@@ -1,0 +1,612 @@
+# backend/docker-compose.yml
+version: "3.9"
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: interestsocial
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:
+# backend/.env
+DATABASE_URL=postgres://dev:dev@localhost:5432/interestsocial
+JWT_SECRET=super-secret-change-me
+PORT=4000
+// backend/prisma/schema.prisma
+datasource db { provider = "postgresql"; url = env("DATABASE_URL") }
+generator client { provider = "prisma-client-js" }
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  displayName  String
+  avatarUrl    String?
+  createdAt    DateTime @default(now())
+  interests    UserInterest[]
+  posts        Post[]
+  likes        Like[]
+  comments     Comment[]
+}
+
+model Interest {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  slug      String   @unique
+  parentId  String?
+  createdAt DateTime @default(now())
+  tags      PostTag[]
+  users     UserInterest[]
+}
+
+model Post {
+  id          String    @id @default(cuid())
+  authorId    String
+  contentText String
+  mediaUrl    String?
+  createdAt   DateTime  @default(now())
+  author      User      @relation(fields: [authorId], references: [id])
+  tags        PostTag[]
+  likes       Like[]
+  comments    Comment[]
+}
+
+model PostTag {
+  postId     String
+  interestId String
+  post       Post     @relation(fields: [postId], references: [id])
+  interest   Interest @relation(fields: [interestId], references: [id])
+  @@id([postId, interestId])
+}
+
+model UserInterest {
+  userId     String
+  interestId String
+  user       User     @relation(fields: [userId], references: [id])
+  interest   Interest @relation(fields: [interestId], references: [id])
+  @@id([userId, interestId])
+}
+
+model Like {
+  id        String  @id @default(cuid())
+  userId    String
+  postId    String
+  createdAt DateTime @default(now())
+  user      User   @relation(fields: [userId], references: [id])
+  post      Post   @relation(fields: [postId], references: [id])
+}
+
+model Comment {
+  id        String  @id @default(cuid())
+  postId    String
+  authorId  String
+  content   String
+  createdAt DateTime @default(now())
+  post      Post    @relation(fields: [postId], references: [id])
+  author    User    @relation(fields: [authorId], references: [id])
+}
+{
+  "name": "interest-social-backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "ts-node src/index.ts",
+    "seed": "ts-node src/seed.ts",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev --name init"
+  },
+  "dependencies": {
+    "@prisma/client": "^5.12.0",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2"
+  },
+  "devDependencies": {
+    "prisma": "^5.12.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.5.4",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.5",
+    "@types/cors": "^2.8.17",
+    "@types/bcryptjs": "^2.4.2"
+  }
+}
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ES2020",
+    "moduleResolution": "Node",
+    "strict": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "outDir": "dist"
+  },
+  "include": ["src/**/*"]
+}
+// backend/src/seed.ts
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+
+const base = ['Travel', 'Gaming', 'Cooking', 'Fitness', 'Music', 'Art', 'Tech', 'Photography', 'DIY', 'Outdoors'];
+
+async function main() {
+  for (const name of base) {
+    const slug = name.toLowerCase();
+    await prisma.interest.upsert({
+      where: { slug },
+      update: {},
+      create: { name, slug }
+    });
+  }
+  console.log('Seeded interests');
+}
+main().finally(() => prisma.$disconnect());
+// backend/src/index.ts
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import { PrismaClient } from '@prisma/client';
+
+const prisma = new PrismaClient();
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const JWT_SECRET = process.env.JWT_SECRET!;
+const PORT = Number(process.env.PORT || 4000);
+
+function auth(req: any, res: any, next: any) {
+  const token = req.headers.authorization?.replace('Bearer ', '');
+  if (!token) return res.status(401).json({ error: 'unauthorized' });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET) as any;
+    next();
+  } catch {
+    res.status(401).json({ error: 'invalid token' });
+  }
+}
+
+// Auth
+app.post('/auth/register', async (req, res) => {
+  const { email, password, displayName } = req.body;
+  const hash = await bcrypt.hash(password, 10);
+  const user = await prisma.user.create({ data: { email, passwordHash: hash, displayName } });
+  const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token, user });
+});
+
+app.post('/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  const user = await prisma.user.findUnique({ where: { email } });
+  if (!user) return res.status(401).json({ error: 'invalid credentials' });
+  const ok = await bcrypt.compare(password, user.passwordHash);
+  if (!ok) return res.status(401).json({ error: 'invalid credentials' });
+  const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token, user });
+});
+
+// Interests
+app.get('/interests', async (_req, res) => {
+  res.json(await prisma.interest.findMany({ orderBy: { name: 'asc' } }));
+});
+
+app.post('/users/me/interests', auth, async (req: any, res) => {
+  const { interestIds } = req.body;
+  const userId = req.user.id;
+  await prisma.userInterest.deleteMany({ where: { userId } });
+  await prisma.userInterest.createMany({ data: interestIds.map((id: string) => ({ userId, interestId: id })) });
+  res.json({ ok: true });
+});
+
+// Posts
+app.post('/posts', auth, async (req: any, res) => {
+  const { contentText, mediaUrl, interestIds } = req.body;
+  const post = await prisma.post.create({
+    data: {
+      authorId: req.user.id,
+      contentText,
+      mediaUrl,
+      tags: { create: interestIds.map((id: string) => ({ interestId: id })) }
+    },
+    include: { author: true, tags: { include: { interest: true } } }
+  });
+  res.status(201).json(post);
+});
+
+app.get('/feed', auth, async (req: any, res) => {
+  const interestIds = (await prisma.userInterest.findMany({ where: { userId: req.user.id } })).map(i => i.interestId);
+  const posts = await prisma.post.findMany({
+    where: { tags: { some: { interestId: { in: interestIds } } } },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+    include: { author: true, tags: { include: { interest: true } }, likes: true, comments: true }
+  });
+  res.json(posts);
+});
+
+app.post('/posts/:id/like', auth, async (req: any, res) => {
+  const existing = await prisma.like.findFirst({ where: { userId: req.user.id, postId: req.params.id } });
+  if (!existing) await prisma.like.create({ data: { userId: req.user.id, postId: req.params.id } });
+  res.json({ ok: true });
+});
+
+app.post('/posts/:id/comment', auth, async (req: any, res) => {
+  const comment = await prisma.comment.create({
+    data: { authorId: req.user.id, postId: req.params.id, content: req.body.content }
+  });
+  res.status(201).json(comment);
+});
+
+app.listen(PORT, () => console.log(`API running on http://localhost:${PORT}`));
+{
+  "name": "interest-social-web",
+  "private": true,
+  "scripts": {
+    "dev": "next dev"
+  },
+  "dependencies": {
+    "next": "^14.2.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  }
+}
+// web/lib/api.ts
+const API = 'http://localhost:4000';
+
+export async function registerDemo() {
+  const res = await fetch(`${API}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: `demo${Date.now()}@demo.com`, password: 'demo1234', displayName: 'Demo' })
+  });
+  return res.json();
+}
+
+export async function getInterests() {
+  const res = await fetch(`${API}/interests`);
+  return res.json();
+}
+
+export async function setUserInterests(token: string, interestIds: string[]) {
+  const res = await fetch(`${API}/users/me/interests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ interestIds })
+  });
+  return res.json();
+}
+
+export async function getFeed(token: string) {
+  const res = await fetch(`${API}/feed`, { headers: { Authorization: `Bearer ${token}` } });
+  return res.json();
+}
+
+export async function createPost(token: string, data: { contentText: string; interestIds: string[] }) {
+  const res = await fetch(`${API}/posts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(data)
+  });
+  return res.json();
+}
+
+export async function likePost(token: string, id: string) {
+  const res = await fetch(`${API}/posts/${id}/like`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  return res.json();
+}
+import { useEffect, useState } from 'react';
+import { registerDemo, getInterests, setUserInterests } from '../lib/api';
+import Link from 'next/link';
+
+export default function Home() {
+  const [token, setToken] = useState<string>('');
+  const [interests, setInterests] = useState<any[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+
+  useEffect(() => {
+    registerDemo().then(d => setToken(d.token));
+    getInterests().then(setInterests);
+  }, []);
+
+  const toggle = (id: string) =>
+    setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+
+  const save = async () => {
+    await setUserInterests(token, selected);
+    window.location.href = `/feed?token=${encodeURIComponent(token)}`;
+  };
+
+  return (
+    <div style={{ maxWidth: 700, margin: '40px auto', padding: 16 }}>
+      <h1>Choose your interests</h1>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 8 }}>
+        {interests.map(i => (
+          <button
+            key={i.id}
+            onClick={() => toggle(i.id)}
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              border: '1px solid #e5e7eb',
+              background: selected.includes(i.id) ? '#4f46e5' : '#fff',
+              color: selected.includes(i.id) ? '#fff' : '#111'
+            }}>
+            {i.name}
+          </button>
+        ))}
+      </div>
+      <button onClick={save} style={{ marginTop: 16, padding: '10px 16px' }}>Continue</button>
+      <p style={{ marginTop: 16 }}>
+        Already have a token? <Link href="/feed">Go to feed</Link>
+      </p>
+    </div>
+  );
+}
+import { useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import Link from 'next/link';
+import { getFeed, likePost } from '../lib/api';
+
+export default function FeedPage() {
+  const params = useSearchParams();
+  const token = params.get('token') || '';
+  const [posts, setPosts] = useState<any[]>([]);
+
+  const load = () => {
+    if (!token) return;
+    getFeed(token).then(setPosts);
+  };
+
+  useEffect(load, [token]);
+
+  return (
+    <div style={{ maxWidth: 700, margin: '40px auto', padding: 16 }}>
+      <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
+        <Link href={`/create?token=${encodeURIComponent(token)}`}>Create post</Link>
+        <Link href={`/`}>Change interests</Link>
+      </div>
+      {posts.map(p => (
+        <div key={p.id} style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: 12, marginBottom: 12 }}>
+          <strong>{p.author.displayName}</strong>
+          <p>{p.contentText}</p>
+          <p style={{ color: '#6b7280' }}>{p.tags.map((t: any) => t.interest.name).join(' • ')}</p>
+          <button onClick={() => likePost(token, p.id).then(load)}>👍 {p.likes.length}</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+import { useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { createPost, getInterests } from '../lib/api';
+
+export default function CreatePage() {
+  const params = useSearchParams();
+  const token = params.get('token') || '';
+  const [content, setContent] = useState('');
+  const [interests, setInterests] = useState<any[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+
+  useEffect(() => { getInterests().then(setInterests); }, []);
+
+  const toggle = (id: string) =>
+    setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+
+  const publish = async () => {
+    await createPost(token, { contentText: content, interestIds: selected });
+    window.history.back();
+  };
+
+  return (
+    <div style={{ maxWidth: 700, margin: '40px auto', padding: 16 }}>
+      <h2>Create post</h2>
+      <textarea value={content} onChange={e => setContent(e.target.value)} rows={4}
+        style={{ width: '100%', border: '1px solid #e5e7eb', borderRadius: 8, padding: 8 }} />
+      <h4>Tag interests</h4>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 8 }}>
+        {interests.map(i => (
+          <button key={i.id} onClick={() => toggle(i.id)}
+            style={{
+              padding: 10, borderRadius: 8, border: '1px solid #e5e7eb',
+              background: selected.includes(i.id) ? '#10b981' : '#fff', color: selected.includes(i.id) ? '#fff' : '#111'
+            }}>
+            {i.name}
+          </button>
+        ))}
+      </div>
+      <button onClick={publish} style={{ marginTop: 12, padding: '10px 16px' }}>Publish</button>
+    </div>
+  );
+}
+{
+  "name": "interest-social-mobile",
+  "private": true,
+  "main": "App.tsx",
+  "scripts": {
+    "start": "expo start"
+  },
+  "dependencies": {
+    "expo": "^51.0.0",
+    "react": "^18.3.1",
+    "react-native": "0.74.3",
+    "@react-navigation/native": "^6.1.9",
+    "@react-navigation/native-stack": "^6.9.12"
+  }
+}
+import React from 'react';
+import { NavigationContainer } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import OnboardingScreen from './screens/OnboardingScreen';
+import FeedScreen from './screens/FeedScreen';
+import CreatePostScreen from './screens/CreatePostScreen';
+
+const Stack = createNativeStackNavigator();
+
+export default function App() {
+  return (
+    <NavigationContainer>
+      <Stack.Navigator initialRouteName="Onboarding">
+        <Stack.Screen name="Onboarding" component={OnboardingScreen} />
+        <Stack.Screen name="Feed" component={FeedScreen} />
+        <Stack.Screen name="CreatePost" component={CreatePostScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+import React, { useEffect, useState } from 'react';
+import { View, Text, FlatList, TouchableOpacity, Button } from 'react-native';
+
+export default function OnboardingScreen({ navigation }: any) {
+  const [interests, setInterests] = useState<any[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [token, setToken] = useState<string>('');
+
+  useEffect(() => {
+    fetch('http://localhost:4000/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: `demo${Date.now()}@demo.com`, password: 'demo1234', displayName: 'Demo' }),
+    }).then(r => r.json()).then(d => setToken(d.token));
+
+    fetch('http://localhost:4000/interests').then(r => r.json()).then(setInterests);
+  }, []);
+
+  const toggle = (id: string) =>
+    setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+
+  const save = async () => {
+    await fetch('http://localhost:4000/users/me/interests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ interestIds: selected }),
+    });
+    navigation.navigate('Feed', { token });
+  };
+
+  return (
+    <View style={{ padding: 16 }}>
+      <Text style={{ fontSize: 24, fontWeight: '600' }}>Choose your interests</Text>
+      <FlatList
+        data={interests}
+        keyExtractor={i => i.id}
+        numColumns={2}
+        renderItem={({ item }) => (
+          <TouchableOpacity
+            onPress={() => toggle(item.id)}
+            style={{
+              margin: 8, padding: 12, borderRadius: 8,
+              backgroundColor: selected.includes(item.id) ? '#4f46e5' : '#e5e7eb',
+            }}>
+            <Text style={{ color: selected.includes(item.id) ? '#fff' : '#111827' }}>{item.name}</Text>
+          </TouchableOpacity>
+        )}
+      />
+      <Button title="Continue" onPress={save} />
+    </View>
+  );
+}
+import React, { useEffect, useState } from 'react';
+import { View, Text, FlatList, Button, TouchableOpacity } from 'react-native';
+
+export default function FeedScreen({ route, navigation }: any) {
+  const token = route.params.token;
+  const [posts, setPosts] = useState<any[]>([]);
+
+  const load = () => {
+    fetch('http://localhost:4000/feed', { headers: { Authorization: `Bearer ${token}` } })
+      .then(r => r.json()).then(setPosts);
+  };
+
+  useEffect(load, []);
+
+  return (
+    <View style={{ flex: 1, padding: 12 }}>
+      <Button title="Create post" onPress={() => navigation.navigate('CreatePost', { token })} />
+      <FlatList
+        data={posts}
+        keyExtractor={p => p.id}
+        renderItem={({ item }) => (
+          <View style={{ marginVertical: 12, padding: 12, borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 8 }}>
+            <Text style={{ fontWeight: '600' }}>{item.author.displayName}</Text>
+            <Text style={{ marginVertical: 8 }}>{item.contentText}</Text>
+            <Text style={{ color: '#6b7280' }}>{item.tags.map((t: any) => t.interest.name).join(' • ')}</Text>
+            <View style={{ flexDirection: 'row', marginTop: 8 }}>
+              <TouchableOpacity
+                onPress={() =>
+                  fetch(`http://localhost:4000/posts/${item.id}/like`, {
+                    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+                  }).then(load)
+                }
+                style={{ marginRight: 12 }}>
+                <Text>👍 {item.likes.length}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+      />
+    </View>
+  );
+}
+import React, { useEffect, useState } from 'react';
+import { View, TextInput, Text, Button, FlatList, TouchableOpacity } from 'react-native';
+
+export default function CreatePostScreen({ route, navigation }: any) {
+  const token = route.params.token;
+  const [contentText, setContentText] = useState('');
+  const [interests, setInterests] = useState<any[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+
+  useEffect(() => {
+    fetch('http://localhost:4000/interests').then(r => r.json()).then(setInterests);
+  }, []);
+
+  const toggle = (id: string) =>
+    setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+
+  const publish = async () => {
+    await fetch('http://localhost:4000/posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ contentText, interestIds: selected }),
+    });
+    navigation.goBack();
+  };
+
+  return (
+    <View style={{ padding: 16 }}>
+      <Text style={{ fontSize: 18, marginBottom: 8 }}>Share something</Text>
+      <TextInput
+        placeholder="What's on your mind?"
+        value={contentText}
+        onChangeText={setContentText}
+        style={{ borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 8, padding: 12, minHeight: 80 }}
+        multiline
+      />
+      <Text style={{ marginTop: 12, fontWeight: '600' }}>Tag interests</Text>
+      <FlatList
+        data={interests}
+        keyExtractor={i => i.id}
+        numColumns={2}
+        renderItem={({ item }) => (
+          <TouchableOpacity
+            onPress={() => toggle(item.id)}
+            style={{
+              margin: 8, padding: 10, borderRadius: 8,
+              backgroundColor: selected.includes(item.id) ? '#10b981' : '#e5e7eb',
+            }}>
+            <Text style={{ color: selected.includes(item.id) ? '#fff' : '#111827' }}>{item.name}</Text>
+          </TouchableOpacity>
+        )}
+      />
+      <Button title="Publish" onPress={publish} />
+    </View>
+  );
+}
